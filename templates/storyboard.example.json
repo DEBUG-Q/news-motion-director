@@ -1,0 +1,56 @@
+{
+  "meta": {
+    "title": "示例选题：一二线城市二手房价格结构分化观察",
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "audio": "public/voiceover.mp3",
+    "srt": "public/voiceover.srt",
+    "avatarPip": null,
+    "burnSubtitles": false
+  },
+  "spaces": [
+    {
+      "id": "space-1-hook",
+      "template": "01-headline-inverse-ruler",
+      "startSec": 0.0,
+      "endSec": 6.5,
+      "teachingGoal": "3秒抛出反常识结论，建立总价与议价空间的反向直觉",
+      "headline": "刚需砍不动了，改善还能猛砍？"
+    },
+    {
+      "id": "space-2-persistent-data",
+      "template": "02-03-04-continuous-data-stage",
+      "startSec": 6.5,
+      "endSec": 48.0,
+      "teachingGoal": "同一视窗内完成：原表精准红框 -> 摇镜折线与红点时间轴 -> 纵向哑铃反向分化与金额体感换算",
+      "sourceImage": "public/chart-table.png",
+      "sourceName": "示例研究院",
+      "moneyTranslation": {
+        "anchorPrice": "300万",
+        "discountPct": "10.0%",
+        "savedAmount": "30万"
+      }
+    },
+    {
+      "id": "space-3-radar-map",
+      "template": "05-radar-scan-map",
+      "startSec": 48.0,
+      "endSec": 56.0,
+      "teachingGoal": "雷达扫光点亮全城涨跌分布，点按聚焦 3-4 个核心片区",
+      "sourceImage": "public/chart-map.png",
+      "sourceName": "示例数据中心",
+      "hotspots": [
+        { "label": "A片区 -4.2%", "x": "25%", "y": "30%", "startFrame": 45 },
+        { "label": "B片区 -1.8%", "x": "55%", "y": "48%", "startFrame": 70 }
+      ]
+    },
+    {
+      "id": "space-4-signal-and-cta",
+      "template": "06-signal-divergence-cta",
+      "startSec": 56.0,
+      "endSec": 72.0,
+      "teachingGoal": "双证据汇流，前卡压暗退后让后卡接棒聚焦，最后二选一互动收口"
+    }
+  ]
+}
