@@ -9,7 +9,7 @@ export const VIDEO_DEFAULTS = {
   width: 1080,
   height: 1920,
   fps: 30,
-  fontFamily: "AlibabaPuHuiTi, Noto Sans SC, sans-serif",
+  fontFamily: "Noto Sans SC, sans-serif",
 } as const;
 
 export const EDITORIAL_COLORS = {

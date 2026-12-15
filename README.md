@@ -16,30 +16,30 @@
 - **20% 点睛手绘与钞票体感**：每屏克制使用亮黄手绘 SVG 批注（下划线 / 椭圆 / 删除线），把冰冷的百分比翻译成大众秒懂的真金白银（如“挂价 300 万，平均直接砍掉 30 万”）。
 - **同一空间连续演进（拒绝 PPT 翻页）**：讲过的数据不凭空消失，而是压暗退后成为参照；原图在同框内平滑摇镜、收束为证据条；焦点转移始终唯一。
 - **严守商业交付洁癖红线**：
-  - 严禁用 AI 生图生成汉字（强制加载本机 **阿里巴巴普惠体 3.0** / **思源黑体** 等免费商用矢量字体）；
-  - 默认零内嵌字幕（方便进剪映二创或叠平台字幕）、零生硬英文副标、零顶部进度条与多余角标；
+  - 严禁用 AI 生图生成汉字（强制加载本机 **合规中文字体** / **思源黑体** 等免费商用矢量字体）；
+  - 默认零内嵌字幕（方便进后期编辑器二创或叠平台字幕）、零生硬英文副标、零顶部进度条与多余角标；
   - 渲染全片前必须先导出关键帧 PNG 做视觉自检（查红框对齐、撞字、视觉重心、地图白边）。
 
 ---
 
 ## 二、安装方式（兼容主流 Agent）
 
-本 Skill 遵循通用 Agent Skills 目录规范，无任何平台专有工具硬编码，原生兼容 **Codex、Claude Code、WorkBuddy、Antigravity、DeepSeek Harness** 等主流 Agent。
+本 Skill 遵循通用 Agent Skills 目录规范，无任何平台专有工具硬编码，原生兼容 主流编码与自动化 Agent 等主流 Agent。
 
 ### 方式 1：全局安装到 `~/.agents/skills/`（推荐）
 ```bash
-git clone https://github.com/debug-q/news-motion-director.git ~/.agents/skills/news-motion-director
+git clone <repository-url> ~/.agents/skills/news-motion-director
 ```
 
-### 方式 2：同步给 Claude Code（软链复用同一份源码）
+### 方式 2：复用到其他 Agent
 ```bash
-mkdir -p ~/.claude/skills
-ln -s ~/.agents/skills/news-motion-director ~/.claude/skills/news-motion-director
+mkdir -p <agent-skills-dir>
+ln -s <installed-skill-dir> <agent-skills-dir>/news-motion-director
 ```
 
 ### 方式 3：前置环境依赖
 - **Node.js**（`>= 20`）与 **FFmpeg**（用于音频时长检测与 Remotion 视频编码）；
-- **免费商用中文字体**：推荐本机安装 [阿里巴巴普惠体 3.0](https://fonts.alibabagroup.com/) 或 思源黑体（Noto Sans SC）。
+- **免费商用中文字体**：推荐本机安装 具有明确使用许可的中文字体。
 
 ---
 
@@ -66,7 +66,7 @@ ln -s ~/.agents/skills/news-motion-director ~/.claude/skills/news-motion-directo
    > “用 `news-motion-director` 制作一条 9:16 竖屏资讯视频：音频 `/path/to/voice.mp3`，字幕 `/path/to/voice.srt`，图表素材 `/path/to/chart1.png`、`/path/to/map.png`。”
 3. **可选高级参数**：
    - 画幅切换：默认 `1080×1920`（`30fps`），可指定 `864×1536`；
-   - 透明通道导出：可指定输出 `ProRes 4444` 透明 `.mov` 进剪映叠真人出镜；
+   - 透明通道导出：可指定输出 `ProRes 4444` 透明 `.mov` 进后期编辑器叠真人出镜；
    - 个人 IP 圆框：提供头像图或口播小视频路径则自动启用左上角圆形 PiP，不提供则隐藏。
 
 ---
@@ -78,10 +78,12 @@ news-motion-director/
 ├── SKILL.md                           # 核心跨 Agent 导演工作流与强制红线
 ├── README.md                          # 中文使用说明
 ├── LICENSE                            # MIT 开源协议
+├── scripts/
+│   └── qa-audit.mjs                    # 渲染后自动体检（需 ffmpeg/ffprobe）
 ├── references/
 │   ├── director-rules.md              # 连续空间、焦点转移、语义→动效映射规则
 │   ├── visual-spec.md                 # 冷灰白极简报刊色板、光学重心与字体回退规范
-│   └── visual-qa-checklist.md         # 渲染前 6 项强制样帧视觉自检清单
+│   └── visual-qa-checklist.md         # 样帧、自动体检与故事板复核清单
 └── templates/
     ├── design-tokens.ts               # Remotion 通用色板与舞台常量
     ├── primitives.tsx                 # 6 大通用动效原语组件库
@@ -89,6 +91,8 @@ news-motion-director/
 ```
 
 ---
+
+交付前按 `references/visual-qa-checklist.md` 运行自动体检并审阅全部故事板和移位中点帧，修复后重跑；完整片渲染成功不等于交付通过。
 
 ## 六、合规与免责声明
 

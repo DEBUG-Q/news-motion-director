@@ -1,0 +1,393 @@
+#!/usr/bin/env node
+/** Local video QA: Node built-ins only; requires ffmpeg and ffprobe on PATH.
+ * node scripts/qa-audit.mjs --video output.mp4 --out audit --scene src/scenes/Scene.tsx
+ * Optional: --transcript words.json --config qa-config.json
+ * Exit 0: no detected risks (manual review still required); 1: risks; 2: error/incomplete source scan.
+ * Pixel analysis is a light editorial-background heuristic, not semantic or collision detection.
+ */
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+const defaults = {
+  backgroundTop: [245, 248, 250], backgroundBottom: [235, 238, 242],
+  paperDistance: 28, whiteThreshold: 248, inkThreshold: 0.015,
+  whiteRatio: 0.35, intrusionThreshold: 0.01,
+  // Normalized [left, top, right, bottom] coordinates; adapt to the target overlay layout.
+  regions: {
+    top: [0.056, 0, 0.944, 225 / 1920],
+    subtitle: [0.056, 1445 / 1920, 0.944, 1545 / 1920],
+    footer: [0.056, 1770 / 1920, 0.944, 1],
+    stage: [0.083, 390 / 1920, 0.917, 1415 / 1920],
+    lower: [0.083, 720 / 1920, 0.917, 1380 / 1920],
+  },
+};
+let config = defaults;
+function parseArgs(argv) {
+  const args = {};
+  for (let i = 2; i < argv.length; i++) {
+    const key = argv[i];
+    if (key === "--help") { args.help = true; continue; }
+    if (!["--video", "--out", "--transcript", "--scene", "--config"].includes(key) ||
+        !argv[i + 1] || argv[i + 1].startsWith("--")) throw new Error(`Invalid argument: ${key}`);
+    args[key.slice(2)] = argv[++i];
+  }
+  return args;
+}
+function loadConfig(file) {
+  const custom = file ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  for (const k of Object.keys(custom)) if (!(k in defaults)) throw new Error(`Unknown configuration: ${k}`);
+  const cfg = {...defaults, ...custom, regions: {...defaults.regions, ...custom.regions}};
+  for (const k of ["backgroundTop", "backgroundBottom"]) {
+    if (!Array.isArray(cfg[k]) || cfg[k].length !== 3 || cfg[k].some(v => !Number.isFinite(v) || v < 0 || v > 255))
+      throw new Error(`Invalid RGB configuration: ${k}`);
+  }
+  for (const [k, r] of Object.entries(cfg.regions)) {
+    if (!(k in defaults.regions) || !Array.isArray(r) || r.length !== 4 || r.some(v => !Number.isFinite(v) || v < 0 || v > 1) || r[0] >= r[2] || r[1] >= r[3])
+      throw new Error(`Invalid normalized region: ${k}`);
+  }
+  for (const k of ["paperDistance", "whiteThreshold", "inkThreshold", "whiteRatio", "intrusionThreshold"]) {
+    const max = k === "paperDistance" ? 765 : k === "whiteThreshold" ? 255 : 1;
+    if (!Number.isFinite(cfg[k]) || cfg[k] < 0 || cfg[k] > max) throw new Error(`Invalid threshold: ${k}`);
+  }
+  return cfg;
+}
+
+function fmtSec(sec) {
+  const m = Math.floor(sec / 60);
+  const s = (sec % 60).toFixed(1).padStart(4, "0");
+  return `${String(m).padStart(2, "0")}:${s}`;
+}
+
+function loadWords(transcriptPath) {
+  if (!transcriptPath) return [];
+  const data = JSON.parse(fs.readFileSync(transcriptPath, "utf8"));
+  const words = [];
+  for (const seg of data.segments || []) {
+    for (const w of seg.words || []) {
+      words.push({
+        word: String(w.word || "").trim(),
+        start: Number(w.start || 0),
+        end: Number(w.end || 0),
+      });
+    }
+  }
+  return words;
+}
+
+function speechInRange(words, startSec, endSec) {
+  const hit = words
+    .filter((w) => w.end >= startSec - 0.1 && w.start <= endSec + 0.1)
+    .map((w) => w.word)
+    .join("");
+  return hit || "(静音/气口)";
+}
+
+function getDuration(videoPath) {
+  const out = execFileSync(
+    "ffprobe",
+    [
+      "-v",
+      "error",
+      "-show_entries",
+      "format=duration",
+      "-of",
+      "default=noprint_wrappers=1:nokey=1",
+      videoPath,
+    ],
+    { encoding: "utf8" }
+  ).trim();
+  const duration = Number(out);
+  if (!Number.isFinite(duration) || duration <= 0) throw new Error("Invalid video duration");
+  return duration;
+}
+
+function analyzeFrames(videoPath, words, durationSec) {
+  const W = 108;
+  const H = 192;
+  const FPS = 2; // 每 0.5s 一帧
+  const raw = execFileSync(
+    "ffmpeg",
+    [
+      "-v",
+      "error",
+      "-i",
+      videoPath,
+      "-vf",
+      `fps=${FPS},scale=${W}:${H}`,
+      "-f",
+      "rawvideo",
+      "-pix_fmt",
+      "rgb24",
+      "-",
+    ],
+    { maxBuffer: Math.max(64 * 1024 * 1024, Math.ceil(durationSec * 2 + 2) * W * H * 3) }
+  );
+
+  const frameSize = W * H * 3;
+  const numFrames = Math.floor(raw.length / frameSize);
+  const samples = [];
+
+  // 冷纸渐变背景参考色：顶部 #F5F8FA (245,248,250) -> 底部 #EBEEF2 (235,238,242)
+  function isNonPaper(r, g, b, y) {
+    const t = y / (H - 1);
+    const [br, bg, bb] = config.backgroundTop.map((v, i) => v + (config.backgroundBottom[i] - v) * t);
+    const dist = Math.abs(r - br) + Math.abs(g - bg) + Math.abs(b - bb);
+    return dist > config.paperDistance;
+  }
+
+  // 忽略纯白卡片外壳底色，检测真正有“字/图/线/色块”的信息像素
+  function isInkOrMedia(r, g, b, y) {
+    if (!isNonPaper(r, g, b, y)) return false;
+    // 纯白卡片底色约 (255,255,255)
+    if (r > 246 && g > 246 && b > 246) return false;
+    return true;
+  }
+
+  for (let f = 0; f < numFrames; f++) {
+    const base = f * frameSize;
+    const sec = f / FPS;
+
+    const regionRatio = (y0, y1, x0, x1, fn) => {
+      let hit = 0;
+      let total = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const idx = base + (y * W + x) * 3;
+          if (fn(raw[idx], raw[idx + 1], raw[idx + 2], y)) hit++;
+          total++;
+        }
+      }
+      return total ? hit / total : 0;
+    };
+
+    const ratio = (name, fn = isInkOrMedia) => {
+      const [x0, y0, x1, y1] = config.regions[name];
+      return regionRatio(Math.floor(y0 * H), Math.ceil(y1 * H), Math.floor(x0 * W), Math.ceil(x1 * W), fn);
+    };
+    const topForbidden = ratio("top");
+    const subForbidden = ratio("subtitle");
+    const footerForbidden = ratio("footer");
+    const stageInk = ratio("stage");
+    const lowerStageInk = ratio("lower");
+    const lowerStageWhite = ratio("lower", (r, g, b) => Math.min(r, g, b) > config.whiteThreshold);
+
+    samples.push({
+      sec,
+      topForbidden,
+      subForbidden,
+      footerForbidden,
+      stageInk,
+      lowerStageInk,
+      lowerStageWhite,
+    });
+  }
+
+  // 聚合连续区间
+  function findRuns(predicate, minFrames) {
+    const runs = [];
+    let startIdx = -1;
+    for (let i = 0; i <= samples.length; i++) {
+      const ok = i < samples.length && predicate(samples[i]);
+      if (ok && startIdx === -1) startIdx = i;
+      if (!ok && startIdx !== -1) {
+        const len = i - startIdx;
+        if (len >= minFrames && Math.min(durationSec, samples[i - 1].sec + 0.5) - samples[startIdx].sec >= minFrames / FPS) {
+          const s0 = samples[startIdx].sec;
+          const s1 = Math.min(durationSec, samples[i - 1].sec + 0.5);
+          runs.push({
+            startSec: s0,
+            endSec: s1,
+            durationSec: Number((s1 - s0).toFixed(1)),
+            speech: speechInRange(words, s0, s1),
+          });
+        }
+        startIdx = -1;
+      }
+    }
+    return runs;
+  }
+
+  // 1. 下半舞台大留白（含开场与收尾，不自动豁免）
+  const maxSec = durationSec;
+  const blankLowerRuns = findRuns(
+    (s) => s.lowerStageInk < config.inkThreshold,
+    3 // >= 1.5s
+  );
+
+  // 2. 空心白框（下半舞台大量纯白卡片底色，但几乎没有文字/图形）
+  const emptyCardRuns = findRuns(
+    (s) => s.lowerStageWhite > config.whiteRatio && s.lowerStageInk < config.inkThreshold,
+    3 // >= 1.5s
+  );
+
+  // 3. 顶部后期叠加标题禁区 (y=0..220) 闯入
+  const topIntrusionRuns = findRuns((s) => s.topForbidden > config.intrusionThreshold, 1);
+
+  // 4. 底部后期叠加字幕禁区 (y=1450..1550) 闯入
+  const subIntrusionRuns = findRuns((s) => s.subForbidden > config.intrusionThreshold, 1);
+
+  const footerIntrusionRuns = findRuns(s => s.footerForbidden > config.intrusionThreshold, 1);
+  if (!numFrames) throw new Error("No video frames decoded");
+  return {
+    footerIntrusionRuns,
+    numFrames,
+    durationSec: maxSec,
+    blankLowerRuns,
+    emptyCardRuns,
+    topIntrusionRuns,
+    subIntrusionRuns,
+  };
+}
+
+function auditSceneCode(scenePath) {
+  if (!scenePath) return {shortReveals: [], coverage: "not-scanned", scenes: 0, reveals: 0};
+  const code = fs.readFileSync(scenePath, "utf8").replace(/\{\/\*[\s\S]*?\*\/\}/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
+  const literal = (tag, name) => {
+    const hit = tag.match(new RegExp(`\\b${name}\\s*=\\s*\\{\\s*([0-9]+(?:\\.[0-9]+)?)\\s*\\}`));
+    return hit ? Number(hit[1]) : undefined;
+  };
+  const shortReveals = [];
+  const blocks = [...code.matchAll(/<SmoothScene\b([^>]*?)>([\s\S]*?)<\/SmoothScene>/g)];
+  let scenes = 0, reveals = 0, unsupported = 0;
+  for (const [index, m] of blocks.entries()) {
+    const fromSec = literal(m[1], "fromSec"), toSec = literal(m[1], "toSec");
+    if (fromSec === undefined || toSec === undefined || toSec <= fromSec) { unsupported++; continue; }
+    // exitSec is the duration prop for this component convention. Other implementations need manual review.
+    const hasFade = /\bexitSec\s*=/.test(m[1]);
+    const fade = hasFade ? literal(m[1], "exitSec") : 0.35;
+    if (fade === undefined) { unsupported++; continue; }
+    scenes++;
+    for (const r of m[2].matchAll(/<WordSyncReveal\b([^>]*?)>/g)) {
+      const atSec = literal(r[1], "atSec");
+      if (atSec === undefined) { unsupported++; continue; }
+      reveals++;
+      const dwell = toSec - fade - Math.max(atSec, fromSec);
+      if (dwell < 1.2 - 1e-9) shortReveals.push({sceneIndex: index + 1, fromSec, toSec, atSec, effectiveDwellSec: Number(dwell.toFixed(3))});
+    }
+  }
+  const totalScenes = (code.match(/<SmoothScene\b/g) || []).length;
+  const totalReveals = (code.match(/<WordSyncReveal\b/g) || []).length;
+  return {shortReveals, scenes, reveals, unsupported,
+    coverage: scenes && reveals && !unsupported && totalScenes === scenes && totalReveals === reveals ? "literal-only" : "incomplete"};
+}
+
+function generateStoryboards(videoPath, outDir, durationSec) {
+  const sbDir = path.join(outDir, "storyboards");
+  fs.mkdirSync(sbDir, { recursive: true });
+  const chunkSec = 20; // 每张故事板 20 秒 (4x5 网格, 1fps)
+  const sheets = [];
+  const totalChunks = Math.ceil(durationSec / chunkSec);
+
+  for (let c = 0; c < totalChunks; c++) {
+    const ss = c * chunkSec;
+    const t = Math.min(chunkSec, Math.max(1, durationSec - ss));
+    const outFile = path.join(sbDir, `storyboard_${c + 1}_${String(ss).padStart(2, "0")}s.png`);
+    // 使用 tile 网格拼接 1fps 故事板（每格 270x480，4x5 = 20 秒）
+    execFileSync("ffmpeg", [
+      "-v",
+      "error",
+      "-y",
+      "-ss",
+      String(ss),
+      "-t",
+      String(t),
+      "-i",
+      videoPath,
+      "-vf",
+      "fps=1,scale=270:480,tile=4x5:margin=6:padding=6:color=0xDCE2E8",
+      "-frames:v",
+      "1",
+      outFile,
+    ]);
+    sheets.push(outFile);
+  }
+  return sheets;
+}
+
+function main() {
+  const args = parseArgs(process.argv);
+  if (args.help || !args.video || !args.out) {
+    console.error("Usage: node scripts/qa-audit.mjs --video <mp4> --out <dir> [--transcript <json>] [--scene <tsx>] [--config <json>]");
+    process.exit(args.help ? 0 : 2);
+  }
+  config = loadConfig(args.config);
+  fs.mkdirSync(args.out, { recursive: true });
+
+  const words = loadWords(args.transcript);
+  const durationSec = getDuration(args.video);
+  const visual = analyzeFrames(args.video, words, durationSec);
+  const codeAudit = auditSceneCode(args.scene);
+  const sheets = generateStoryboards(args.video, args.out, durationSec);
+
+  const lines = [
+    `# 视频节奏与留白自动体检报告`,
+    ``,
+    `- **视频文件**：\`${args.video}\``,
+    `- **视频时长**：\`${durationSec.toFixed(2)}s\`（每 0.5s 采样，共分析 \`${visual.numFrames}\` 帧）`,
+    ``,
+    `- 像素扫描为启发式候选，非语义判定；安全区采用归一化配置，采样间隙碰撞需人工查中点帧。`,
+    `- 源码覆盖：${codeAudit.coverage}；场景 ${codeAudit.scenes}；入场 ${codeAudit.reveals}。仅支持字面量时间与上述组件约定，其他组件、嵌套退场和动态表达式须人工核算。`,
+    `- 最短可读停留标准 ≥1.2s；这里只扣场景淡出，入场耗时、子层退场还需人工扣除。`,
+    `- 自动结果不代表交付通过：仍须审阅所有 1fps 故事板与移位中点帧；未解决告警不得交付。`,
+    ``,
+    `## 一、核心体检结论`,
+    `- **落款预留区闯入**：${visual.footerIntrusionRuns.length} 处`,
+    `- **下半舞台大留白（连续 ≥ 1.5s 无实质图形/文字）**：${visual.blankLowerRuns.length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${visual.blankLowerRuns.length} 处`}`,
+    `- **空心大白框傻等（连续 ≥ 1.5s 仅白框无内容）**：${visual.emptyCardRuns.length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${visual.emptyCardRuns.length} 处`}`,
+    `- **顶部预留区（配置 regions.top） 闯入**：${visual.topIntrusionRuns.length === 0 ? "✅ 未发现候选" : `❌ 发现 ${visual.topIntrusionRuns.length} 处`}`,
+    `- **字幕预留区（配置 regions.subtitle） 闯入**：${visual.subIntrusionRuns.length === 0 ? "✅ 未发现候选" : `❌ 发现 ${visual.subIntrusionRuns.length} 处`}`,
+    `- **源码短停留风险（有效停留 < 1.2s）**：${codeAudit.shortReveals.length === 0 ? (codeAudit.coverage === "literal-only" ? "✅ 已支持字面量扫描未发现候选" : "⚠️ 未完整扫描，须人工核算") : `⚠️ 发现 ${codeAudit.shortReveals.length} 处`}`,
+    ``,
+  ];
+
+  if (visual.blankLowerRuns.length > 0) {
+    lines.push(`## 二、下半舞台大留白明细`);
+    for (const r of visual.blankLowerRuns) {
+      lines.push(`- \`${fmtSec(r.startSec)} – ${fmtSec(r.endSec)}\`（持续 **${r.durationSec}s**）｜口播：${r.speech}`);
+    }
+    lines.push(``);
+  }
+
+  if (visual.emptyCardRuns.length > 0) {
+    lines.push(`## 三、空心白框傻等明细`);
+    for (const r of visual.emptyCardRuns) {
+      lines.push(`- \`${fmtSec(r.startSec)} – ${fmtSec(r.endSec)}\`（持续 **${r.durationSec}s**）｜口播：${r.speech}`);
+    }
+    lines.push(``);
+  }
+
+  if (visual.topIntrusionRuns.length > 0 || visual.subIntrusionRuns.length > 0 || visual.footerIntrusionRuns.length > 0) {
+    lines.push(`## 四、安全区闯入明细`);
+    for (const r of visual.topIntrusionRuns) {
+      lines.push(`- [顶部禁区] \`${fmtSec(r.startSec)} – ${fmtSec(r.endSec)}\`｜口播：${r.speech}`);
+    }
+    for (const r of visual.subIntrusionRuns) {
+      lines.push(`- [底部字幕区] \`${fmtSec(r.startSec)} – ${fmtSec(r.endSec)}\`｜口播：${r.speech}`);
+    }
+    for (const r of visual.footerIntrusionRuns) lines.push(`- [落款预留区] ${fmtSec(r.startSec)} – ${fmtSec(r.endSec)}`);
+    lines.push(``);
+  }
+
+  if (codeAudit.shortReveals.length > 0) {
+    lines.push(`## 五、源码短停留风险明细`);
+    for (const r of codeAudit.shortReveals) {
+      lines.push(`- Scene #${r.sceneIndex} (\`${r.fromSec}s–${r.toSec}s\`): \`atSec=${r.atSec}s\`，扣除淡出仅停留 **${r.effectiveDwellSec}s**`);
+    }
+    lines.push(``);
+  }
+
+  lines.push(`## 六、1fps 故事板长图`);
+  for (const s of sheets) {
+    lines.push(`- \`${s}\``);
+  }
+
+  const reportPath = path.join(args.out, "audit_report.md");
+  fs.writeFileSync(reportPath, lines.join("\n") + "\n", "utf8");
+  fs.writeFileSync(path.join(args.out, "audit_report.json"), JSON.stringify({durationSec, config, visual, codeAudit, sheets}, null, 2) + "\n");
+  console.log(lines.join("\n"));
+  const risks = [visual.blankLowerRuns, visual.emptyCardRuns, visual.topIntrusionRuns, visual.subIntrusionRuns, visual.footerIntrusionRuns, codeAudit.shortReveals].reduce((n, r) => n + r.length, 0);
+  process.exitCode = risks ? 1 : codeAudit.coverage !== "literal-only" ? 2 : 0;
+}
+
+try { main(); } catch (error) { console.error(`QA audit failed: ${error.message}`); process.exitCode = 2; }
