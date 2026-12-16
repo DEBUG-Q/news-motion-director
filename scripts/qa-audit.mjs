@@ -240,14 +240,15 @@ function analyzeFrames(videoPath, words, durationSec) {
   };
 }
 
-function auditSceneCode(scenePath) {
-  if (!scenePath) return {shortReveals: [], coverage: "not-scanned", scenes: 0, reveals: 0};
+function auditSceneCode(scenePath, durationSec = 0) {
+  if (!scenePath) return {shortReveals: [], sceneOverlaps: [], finalFadeIssue: null, coverage: "not-scanned", scenes: 0, reveals: 0};
   const code = fs.readFileSync(scenePath, "utf8").replace(/\{\/\*[\s\S]*?\*\/\}/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
   const literal = (tag, name) => {
     const hit = tag.match(new RegExp(`\\b${name}\\s*=\\s*\\{\\s*([0-9]+(?:\\.[0-9]+)?)\\s*\\}`));
     return hit ? Number(hit[1]) : undefined;
   };
   const shortReveals = [];
+  const parsedScenes = [];
   const blocks = [...code.matchAll(/<SmoothScene\b([^>]*?)>([\s\S]*?)<\/SmoothScene>/g)];
   let scenes = 0, reveals = 0, unsupported = 0;
   for (const [index, m] of blocks.entries()) {
@@ -258,6 +259,7 @@ function auditSceneCode(scenePath) {
     const fade = hasFade ? literal(m[1], "exitSec") : 0.35;
     if (fade === undefined) { unsupported++; continue; }
     scenes++;
+    parsedScenes.push({sceneIndex: index + 1, fromSec, toSec, exitSec: fade});
     for (const r of m[2].matchAll(/<WordSyncReveal\b([^>]*?)>/g)) {
       const atSec = literal(r[1], "atSec");
       if (atSec === undefined) { unsupported++; continue; }
@@ -266,9 +268,38 @@ function auditSceneCode(scenePath) {
       if (dwell < 1.2 - 1e-9) shortReveals.push({sceneIndex: index + 1, fromSec, toSec, atSec, effectiveDwellSec: Number(dwell.toFixed(3))});
     }
   }
+  parsedScenes.sort((a, b) => a.fromSec - b.fromSec);
+  const sceneOverlaps = [];
+  for (let i = 1; i < parsedScenes.length; i++) {
+    const prev = parsedScenes[i - 1], curr = parsedScenes[i];
+    const overlap = prev.toSec - curr.fromSec;
+    if (overlap > 0.02) {
+      sceneOverlaps.push({
+        prevIndex: prev.sceneIndex,
+        currIndex: curr.sceneIndex,
+        prevToSec: prev.toSec,
+        currFromSec: curr.fromSec,
+        overlapSec: Number(overlap.toFixed(2)),
+      });
+    }
+  }
+  let finalFadeIssue = null;
+  if (parsedScenes.length > 0 && durationSec > 0) {
+    const last = parsedScenes[parsedScenes.length - 1];
+    const fadeStart = last.toSec - last.exitSec;
+    if (fadeStart < durationSec - 0.15) {
+      finalFadeIssue = {
+        sceneIndex: last.sceneIndex,
+        toSec: last.toSec,
+        exitSec: last.exitSec,
+        fadeStartSec: Number(fadeStart.toFixed(2)),
+        durationSec: Number(durationSec.toFixed(2)),
+      };
+    }
+  }
   const totalScenes = (code.match(/<SmoothScene\b/g) || []).length;
   const totalReveals = (code.match(/<WordSyncReveal\b/g) || []).length;
-  return {shortReveals, scenes, reveals, unsupported,
+  return {shortReveals, sceneOverlaps, finalFadeIssue, scenes, reveals, unsupported,
     coverage: scenes && reveals && !unsupported && totalScenes === scenes && totalReveals === reveals ? "literal-only" : "incomplete"};
 }
 
@@ -317,7 +348,7 @@ function main() {
   const words = loadWords(args.transcript);
   const durationSec = getDuration(args.video);
   const visual = analyzeFrames(args.video, words, durationSec);
-  const codeAudit = auditSceneCode(args.scene);
+  const codeAudit = auditSceneCode(args.scene, durationSec);
   const sheets = generateStoryboards(args.video, args.out, durationSec);
 
   const lines = [
@@ -338,6 +369,8 @@ function main() {
     `- **顶部预留区（配置 regions.top） 闯入**：${visual.topIntrusionRuns.length === 0 ? "✅ 未发现候选" : `❌ 发现 ${visual.topIntrusionRuns.length} 处`}`,
     `- **字幕预留区（配置 regions.subtitle） 闯入**：${visual.subIntrusionRuns.length === 0 ? "✅ 未发现候选" : `❌ 发现 ${visual.subIntrusionRuns.length} 处`}`,
     `- **源码短停留风险（有效停留 < 1.2s）**：${codeAudit.shortReveals.length === 0 ? (codeAudit.coverage === "literal-only" ? "✅ 已支持字面量扫描未发现候选" : "⚠️ 未完整扫描，须人工核算") : `⚠️ 发现 ${codeAudit.shortReveals.length} 处`}`,
+    `- **相邻场景时间重叠残影（prev.toSec > next.fromSec）**：${codeAudit.sceneOverlaps.length === 0 ? "✅ 未发现候选" : `❌ 发现 ${codeAudit.sceneOverlaps.length} 处`}`,
+    `- **终帧提前渐隐风险（最后一幕未覆盖至片尾）**：${!codeAudit.finalFadeIssue ? "✅ 未发现候选" : `❌ 发现 1 处（${codeAudit.finalFadeIssue.fadeStartSec}s 起开始淡出）`}`,
     ``,
   ];
 
@@ -377,6 +410,18 @@ function main() {
     lines.push(``);
   }
 
+  if (codeAudit.sceneOverlaps.length > 0 || codeAudit.finalFadeIssue) {
+    lines.push(`## 五之二、切镜残影与终帧渐隐明细`);
+    for (const o of codeAudit.sceneOverlaps) {
+      lines.push(`- [切镜重叠残影] Scene #${o.prevIndex} (\`toSec=${o.prevToSec}s\`) 与 Scene #${o.currIndex} (\`fromSec=${o.currFromSec}s\`) 重叠 **${o.overlapSec}s**`);
+    }
+    if (codeAudit.finalFadeIssue) {
+      const f = codeAudit.finalFadeIssue;
+      lines.push(`- [终帧渐隐] 最后一幕 Scene #${f.sceneIndex} (\`toSec=${f.toSec}s, exitSec=${f.exitSec}s\`) 于 \`${f.fadeStartSec}s\` 提前淡出（片长 \`${f.durationSec}s\`）`);
+    }
+    lines.push(``);
+  }
+
   lines.push(`## 六、1fps 故事板长图`);
   for (const s of sheets) {
     lines.push(`- \`${s}\``);
@@ -386,7 +431,7 @@ function main() {
   fs.writeFileSync(reportPath, lines.join("\n") + "\n", "utf8");
   fs.writeFileSync(path.join(args.out, "audit_report.json"), JSON.stringify({durationSec, config, visual, codeAudit, sheets}, null, 2) + "\n");
   console.log(lines.join("\n"));
-  const risks = [visual.blankLowerRuns, visual.emptyCardRuns, visual.topIntrusionRuns, visual.subIntrusionRuns, visual.footerIntrusionRuns, codeAudit.shortReveals].reduce((n, r) => n + r.length, 0);
+  const risks = [visual.blankLowerRuns, visual.emptyCardRuns, visual.topIntrusionRuns, visual.subIntrusionRuns, visual.footerIntrusionRuns, codeAudit.shortReveals, codeAudit.sceneOverlaps].reduce((n, r) => n + r.length, 0) + (codeAudit.finalFadeIssue ? 1 : 0);
   process.exitCode = risks ? 1 : codeAudit.coverage !== "literal-only" ? 2 : 0;
 }
 
