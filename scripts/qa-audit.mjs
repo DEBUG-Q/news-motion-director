@@ -241,7 +241,7 @@ function analyzeFrames(videoPath, words, durationSec) {
 }
 
 function auditSceneCode(scenePath, durationSec = 0) {
-  if (!scenePath) return {shortReveals: [], sceneOverlaps: [], finalFadeIssue: null, coverage: "not-scanned", scenes: 0, reveals: 0};
+  if (!scenePath) return {shortReveals: [], sceneOverlaps: [], finalFadeIssue: null, staticSplitRisks: [], coverage: "not-scanned", scenes: 0, reveals: 0};
   const code = fs.readFileSync(scenePath, "utf8").replace(/\{\/\*[\s\S]*?\*\/\}/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
   const literal = (tag, name) => {
     const hit = tag.match(new RegExp(`\\b${name}\\s*=\\s*\\{\\s*([0-9]+(?:\\.[0-9]+)?)\\s*\\}`));
@@ -297,9 +297,20 @@ function auditSceneCode(scenePath, durationSec = 0) {
       };
     }
   }
+  // 检查静态双栏容器内嵌延迟 WordSyncReveal（易导致单侧预留白洞，应改用 SoloToSplit）
+  const staticSplitRisks = [];
+  const splitRe = /gridTemplateColumns\s*:\s*["']1fr\s+1fr["']|display\s*:\s*["']flex["'][\s\S]{0,120}gap\s*:/g;
+  for (const sm of code.matchAll(splitRe)) {
+    const windowCode = code.slice(sm.index, sm.index + 900);
+    const revMatches = [...windowCode.matchAll(/<WordSyncReveal\b[^>]*>/g)];
+    if (revMatches.length >= 2) {
+      const lineNo = code.slice(0, sm.index).split("\n").length;
+      staticSplitRisks.push({line: lineNo, revealCount: revMatches.length});
+    }
+  }
   const totalScenes = (code.match(/<SmoothScene\b/g) || []).length;
   const totalReveals = (code.match(/<WordSyncReveal\b/g) || []).length;
-  return {shortReveals, sceneOverlaps, finalFadeIssue, scenes, reveals, unsupported,
+  return {shortReveals, sceneOverlaps, finalFadeIssue, staticSplitRisks, scenes, reveals, unsupported,
     coverage: scenes && reveals && !unsupported && totalScenes === scenes && totalReveals === reveals ? "literal-only" : "incomplete"};
 }
 
@@ -371,6 +382,7 @@ function main() {
     `- **源码短停留风险（有效停留 < 1.2s）**：${codeAudit.shortReveals.length === 0 ? (codeAudit.coverage === "literal-only" ? "✅ 已支持字面量扫描未发现候选" : "⚠️ 未完整扫描，须人工核算") : `⚠️ 发现 ${codeAudit.shortReveals.length} 处`}`,
     `- **相邻场景时间重叠残影（prev.toSec > next.fromSec）**：${codeAudit.sceneOverlaps.length === 0 ? "✅ 未发现候选" : `❌ 发现 ${codeAudit.sceneOverlaps.length} 处`}`,
     `- **终帧提前渐隐风险（最后一幕未覆盖至片尾）**：${!codeAudit.finalFadeIssue ? "✅ 未发现候选" : `❌ 发现 1 处（${codeAudit.finalFadeIssue.fadeStartSec}s 起开始淡出）`}`,
+    `- **静态双栏预留白洞风险（建议改用 SoloToSplit）**：${(codeAudit.staticSplitRisks || []).length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${codeAudit.staticSplitRisks.length} 处`}`,
     ``,
   ];
 
@@ -418,6 +430,14 @@ function main() {
     if (codeAudit.finalFadeIssue) {
       const f = codeAudit.finalFadeIssue;
       lines.push(`- [终帧渐隐] 最后一幕 Scene #${f.sceneIndex} (\`toSec=${f.toSec}s, exitSec=${f.exitSec}s\`) 于 \`${f.fadeStartSec}s\` 提前淡出（片长 \`${f.durationSec}s\`）`);
+    }
+    lines.push(``);
+  }
+
+  if ((codeAudit.staticSplitRisks || []).length > 0) {
+    lines.push(`## 五之三、静态双栏预留白洞风险明细`);
+    for (const s of codeAudit.staticSplitRisks) {
+      lines.push(`- 源码第 \`L${s.line}\` 行附近静态双栏容器内嵌套了 ${s.revealCount} 个 \`WordSyncReveal\`，易造成右栏空等，建议改用 \`<SoloToSplit>\``);
     }
     lines.push(``);
   }
