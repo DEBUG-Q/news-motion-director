@@ -208,10 +208,10 @@ function analyzeFrames(videoPath, words, durationSec) {
     return runs;
   }
 
-  // 1. 下半舞台大留白（含开场与收尾，不自动豁免）
+  // 1. 下半舞台大留白（仅当全舞台也偏空时报警；若采用“主视觉居中舒展、后续柔缓上移让位”防剧透构图且 stageInk 充足，则不误报诱导提前剧透）
   const maxSec = durationSec;
   const blankLowerRuns = findRuns(
-    (s) => s.lowerStageInk < config.inkThreshold,
+    (s) => s.lowerStageInk < config.inkThreshold && s.stageInk < 0.055,
     3 // >= 1.5s
   );
 
@@ -241,7 +241,7 @@ function analyzeFrames(videoPath, words, durationSec) {
 }
 
 function auditSceneCode(scenePath, durationSec = 0) {
-  if (!scenePath) return {shortReveals: [], sceneOverlaps: [], finalFadeIssue: null, staticSplitRisks: [], coverage: "not-scanned", scenes: 0, reveals: 0};
+  if (!scenePath) return {shortReveals: [], sceneOverlaps: [], finalFadeIssue: null, staticSplitRisks: [], rushedRevealRisks: [], coverage: "not-scanned", scenes: 0, reveals: 0};
   const code = fs.readFileSync(scenePath, "utf8").replace(/\{\/\*[\s\S]*?\*\/\}/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
   const literal = (tag, name) => {
     const hit = tag.match(new RegExp(`\\b${name}\\s*=\\s*\\{\\s*([0-9]+(?:\\.[0-9]+)?)\\s*\\}`));
@@ -308,9 +308,25 @@ function auditSceneCode(scenePath, durationSec = 0) {
       staticSplitRisks.push({line: lineNo, revealCount: revMatches.length});
     }
   }
+  // 检查过急生硬动效（SmoothScene enterSec < 0.30 或 WordSyncReveal durationSec < 0.45）
+  const rushedRevealRisks = [];
+  for (const sm of code.matchAll(/<SmoothScene\b([^>]*?)>/g)) {
+    const enterSec = literal(sm[1], "enterSec");
+    if (enterSec !== undefined && enterSec < 0.3) {
+      const lineNo = code.slice(0, sm.index).split("\n").length;
+      rushedRevealRisks.push({line: lineNo, kind: "SmoothScene.enterSec", value: enterSec});
+    }
+  }
+  for (const rm of code.matchAll(/<WordSyncReveal\b([^>]*?)>/g)) {
+    const dur = literal(rm[1], "durationSec");
+    if (dur !== undefined && dur < 0.45) {
+      const lineNo = code.slice(0, rm.index).split("\n").length;
+      rushedRevealRisks.push({line: lineNo, kind: "WordSyncReveal.durationSec", value: dur});
+    }
+  }
   const totalScenes = (code.match(/<SmoothScene\b/g) || []).length;
   const totalReveals = (code.match(/<WordSyncReveal\b/g) || []).length;
-  return {shortReveals, sceneOverlaps, finalFadeIssue, staticSplitRisks, scenes, reveals, unsupported,
+  return {shortReveals, sceneOverlaps, finalFadeIssue, staticSplitRisks, rushedRevealRisks, scenes, reveals, unsupported,
     coverage: scenes && reveals && !unsupported && totalScenes === scenes && totalReveals === reveals ? "literal-only" : "incomplete"};
 }
 
@@ -383,6 +399,7 @@ function main() {
     `- **相邻场景时间重叠残影（prev.toSec > next.fromSec）**：${codeAudit.sceneOverlaps.length === 0 ? "✅ 未发现候选" : `❌ 发现 ${codeAudit.sceneOverlaps.length} 处`}`,
     `- **终帧提前渐隐风险（最后一幕未覆盖至片尾）**：${!codeAudit.finalFadeIssue ? "✅ 未发现候选" : `❌ 发现 1 处（${codeAudit.finalFadeIssue.fadeStartSec}s 起开始淡出）`}`,
     `- **静态双栏预留白洞风险（建议改用 SoloToSplit）**：${(codeAudit.staticSplitRisks || []).length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${codeAudit.staticSplitRisks.length} 处`}`,
+    `- **过急生硬入场风险（enterSec<0.30s 或 durationSec<0.45s）**：${(codeAudit.rushedRevealRisks || []).length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${codeAudit.rushedRevealRisks.length} 处`}`,
     ``,
   ];
 
