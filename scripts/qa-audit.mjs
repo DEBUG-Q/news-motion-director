@@ -324,9 +324,30 @@ function auditSceneCode(scenePath, durationSec = 0) {
       rushedRevealRisks.push({line: lineNo, kind: "WordSyncReveal.durationSec", value: dur});
     }
   }
+  // 2026-12-22 新增四项高频复发顽疾静态拦截：
+  // 1) 卡片预设固定 minHeight>=260 易造成下方大片空白等语音拉齐（应改用 SoftGrow 动态长高）
+  // 2) sec < X ? 三元硬切无平滑过渡
+  // 3) JSX 文案中数字带千位逗号（如 28,205 应写 28205）
+  // 4) SafeAvatar 漏传 returnAtSec 导致片尾头像未回中放大
+  const polishRisks = [];
+  for (const mh of code.matchAll(/\bminHeight\s*:\s*(\d+)/g)) {
+    if (Number(mh[1]) >= 260) {
+      polishRisks.push({line: code.slice(0, mh.index).split("\n").length, kind: "fixed-minHeight", detail: `minHeight:${mh[1]}（易撑出空心大白框，改用随口播逐行长高 SoftGrow）`});
+    }
+  }
+  for (const hc of code.matchAll(/\b(?:sec|frame)\s*<\s*\d+(?:\.\d+)?\s*\?/g)) {
+    polishRisks.push({line: code.slice(0, hc.index).split("\n").length, kind: "hard-cut-ternary", detail: `${hc[0]}（硬切无过渡，改用 opacity/translateY 平滑退场）`});
+  }
+  for (const cm of code.matchAll(/>[^<{]*\b(\d{1,3},\d{3}(?:,\d{3})*)\b[^<}]*</g)) {
+    polishRisks.push({line: code.slice(0, cm.index).split("\n").length, kind: "thousands-comma", detail: `数字 "${cm[1]}" 带千位逗号（中文短视频请去掉逗号直接写数字）`});
+  }
+  const avatarTag = code.match(/<SafeAvatar\b([^>]*?)>/);
+  if (avatarTag && !/\breturnAtSec\s*=/.test(avatarTag[1])) {
+    polishRisks.push({line: code.slice(0, avatarTag.index).split("\n").length, kind: "missing-returnAtSec", detail: `SafeAvatar 未传 returnAtSec（片尾头像应平滑回中放大）`});
+  }
   const totalScenes = (code.match(/<SmoothScene\b/g) || []).length;
   const totalReveals = (code.match(/<WordSyncReveal\b/g) || []).length;
-  return {shortReveals, sceneOverlaps, finalFadeIssue, staticSplitRisks, rushedRevealRisks, scenes, reveals, unsupported,
+  return {shortReveals, sceneOverlaps, finalFadeIssue, staticSplitRisks, rushedRevealRisks, polishRisks, scenes, reveals, unsupported,
     coverage: scenes && reveals && !unsupported && totalScenes === scenes && totalReveals === reveals ? "literal-only" : "incomplete"};
 }
 
@@ -400,6 +421,7 @@ function main() {
     `- **终帧提前渐隐风险（最后一幕未覆盖至片尾）**：${!codeAudit.finalFadeIssue ? "✅ 未发现候选" : `❌ 发现 1 处（${codeAudit.finalFadeIssue.fadeStartSec}s 起开始淡出）`}`,
     `- **静态双栏预留白洞风险（建议改用 SoloToSplit）**：${(codeAudit.staticSplitRisks || []).length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${codeAudit.staticSplitRisks.length} 处`}`,
     `- **过急生硬入场风险（enterSec<0.30s 或 durationSec<0.45s）**：${(codeAudit.rushedRevealRisks || []).length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${codeAudit.rushedRevealRisks.length} 处`}`,
+    `- **高频细节顽疾（固定minHeight空框 / 硬切 / 千位逗号 / 漏片尾回中）**：${(codeAudit.polishRisks || []).length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${codeAudit.polishRisks.length} 处`}`,
     ``,
   ];
 
@@ -455,6 +477,14 @@ function main() {
     lines.push(`## 五之三、静态双栏预留白洞风险明细`);
     for (const s of codeAudit.staticSplitRisks) {
       lines.push(`- 源码第 \`L${s.line}\` 行附近静态双栏容器内嵌套了 ${s.revealCount} 个 \`WordSyncReveal\`，易造成右栏空等，建议改用 \`<SoloToSplit>\``);
+    }
+    lines.push(``);
+  }
+
+  if ((codeAudit.polishRisks || []).length > 0) {
+    lines.push(`## 五之四、高频细节顽疾明细`);
+    for (const p of codeAudit.polishRisks) {
+      lines.push(`- 源码第 \`L${p.line}\` 行 [${p.kind}]：${p.detail}`);
     }
     lines.push(``);
   }
