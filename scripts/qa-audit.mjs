@@ -20,6 +20,7 @@ const defaults = {
     footer: [0.056, 1770 / 1920, 0.944, 1],
     stage: [0.083, 390 / 1920, 0.917, 1415 / 1920],
     lower: [0.083, 720 / 1920, 0.917, 1380 / 1920],
+    midCore: [0.083, 660 / 1920, 0.917, 1080 / 1920],
   },
 };
 let config = defaults;
@@ -174,7 +175,23 @@ function analyzeFrames(videoPath, words, durationSec) {
     const footerForbidden = ratio("footer");
     const stageInk = ratio("stage");
     const lowerStageInk = ratio("lower");
+    const midCoreInk = ratio("midCore");
     const lowerStageWhite = ratio("lower", (r, g, b) => Math.min(r, g, b) > config.whiteThreshold);
+
+    // 计算正文舞台有效墨水像素的横向质心（0..1），检测整体明显偏左/偏右失衡
+    const [sx0, sy0, sx1, sy1] = config.regions.stage;
+    let sumX = 0;
+    let countInk = 0;
+    for (let y = Math.floor(sy0 * H); y < Math.ceil(sy1 * H); y++) {
+      for (let x = Math.floor(sx0 * W); x < Math.ceil(sx1 * W); x++) {
+        const idx = base + (y * W + x) * 3;
+        if (isInkOrMedia(raw[idx], raw[idx + 1], raw[idx + 2], y)) {
+          sumX += (x + 0.5) / W;
+          countInk++;
+        }
+      }
+    }
+    const centerXNorm = countInk > 0 ? sumX / countInk : 0.5;
 
     samples.push({
       sec,
@@ -183,7 +200,9 @@ function analyzeFrames(videoPath, words, durationSec) {
       footerForbidden,
       stageInk,
       lowerStageInk,
+      midCoreInk,
       lowerStageWhite,
+      centerXNorm,
     });
   }
 
@@ -212,11 +231,17 @@ function analyzeFrames(videoPath, words, durationSec) {
     return runs;
   }
 
-  // 1. 下半舞台大留白（仅当全舞台也偏空时报警；若采用“主视觉居中舒展、后续柔缓上移让位”防剧透构图且 stageInk 充足，则不误报诱导提前剧透）
+  // 1. 下半舞台大留白（同时监测 midCore 中段核心视觉带，防止一根底部装饰细线骗过留白检测）
   const maxSec = durationSec;
   const blankLowerRuns = findRuns(
-    (s) => s.lowerStageInk < config.inkThreshold && s.stageInk < 0.055,
-    3 // >= 1.5s
+    (s) => (s.lowerStageInk < config.inkThreshold && s.stageInk < 0.055) || (s.midCoreInk < 0.01 && s.stageInk < 0.04),
+    4 // >= 2.0s
+  );
+
+  // 1b. 水平视觉重心严重偏离（内容全挤在左侧或右侧，偏离画布中轴 > 8.5% 且持续 >= 2.0s）
+  const horizontalBiasRuns = findRuns(
+    (s) => s.stageInk >= 0.025 && Math.abs(s.centerXNorm - 0.5) > 0.085,
+    4 // >= 2.0s
   );
 
   // 2. 空心白框（下半舞台大量纯白卡片底色，但几乎没有文字/图形）
@@ -238,6 +263,7 @@ function analyzeFrames(videoPath, words, durationSec) {
     numFrames,
     durationSec: maxSec,
     blankLowerRuns,
+    horizontalBiasRuns,
     emptyCardRuns,
     topIntrusionRuns,
     subIntrusionRuns,
@@ -481,7 +507,8 @@ function main() {
     ``,
     `## 一、核心体检结论`,
     `- **落款预留区闯入**：${visual.footerIntrusionRuns.length} 处`,
-    `- **下半舞台大留白（连续 ≥ 1.5s 无实质图形/文字）**：${visual.blankLowerRuns.length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${visual.blankLowerRuns.length} 处`}`,
+    `- **下半舞台/中段核心大留白（连续 ≥ 2.0s 无实质图形/文字）**：${visual.blankLowerRuns.length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${visual.blankLowerRuns.length} 处`}`,
+    `- **水平视觉重心严重偏离（整体偏左/偏右 > 8.5% 持续 ≥ 2.0s）**：${(visual.horizontalBiasRuns || []).length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${visual.horizontalBiasRuns.length} 处`}`,
     `- **空心大白框傻等（连续 ≥ 1.5s 仅白框无内容）**：${visual.emptyCardRuns.length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${visual.emptyCardRuns.length} 处`}`,
     `- **顶部预留区（配置 regions.top） 闯入**：${visual.topIntrusionRuns.length === 0 ? "✅ 未发现候选" : `❌ 发现 ${visual.topIntrusionRuns.length} 处`}`,
     `- **字幕预留区（配置 regions.subtitle） 闯入**：${visual.subIntrusionRuns.length === 0 ? "✅ 未发现候选" : `❌ 发现 ${visual.subIntrusionRuns.length} 处`}`,
@@ -499,6 +526,14 @@ function main() {
     lines.push(`## 二、下半舞台大留白明细`);
     for (const r of visual.blankLowerRuns) {
       lines.push(`- \`${fmtSec(r.startSec)} – ${fmtSec(r.endSec)}\`（持续 **${r.durationSec}s**）｜口播：${r.speech}`);
+    }
+    lines.push(``);
+  }
+
+  if ((visual.horizontalBiasRuns || []).length > 0) {
+    lines.push(`## 二之二、水平视觉重心偏离明细`);
+    for (const r of visual.horizontalBiasRuns) {
+      lines.push(`- \`${fmtSec(r.startSec)} – ${fmtSec(r.endSec)}\`（持续 **${r.durationSec}s**）｜口播：${r.speech}（请检查是否因 flex-start 靠左堆砌导致右侧出血位过宽）`);
     }
     lines.push(``);
   }
