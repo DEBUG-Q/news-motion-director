@@ -88,3 +88,16 @@
 3. **报纸剪报与物理盖章（Newspaper Clip & Verdict Stamp）**：政策要点/结论反转采用微倾斜剪报滑入与惯性红章盖戳。
 4. **物理隐喻数据可视化**：优先用天平跷跷板（`BalanceScale`）、水位蒸发警戒线（`WaterLevelDrain`）、仪表盘甩表（`GaugeMeter`）、横向推进时间轴卷轴（`ScrollTimeline`）与交易所翻牌数字（`SplitFlapCounter`）替代平淡柱状图。
 5. **动态手绘插画引擎（Sketch Illustration）**：用逐笔描边线稿（`strokeDashoffset`）+ 马克笔水彩斜刷填色 + 确定性帧时钟微抖（Boiling Line，无随机值）呈现房源、人潮、钱包、杠杆、政策喇叭等具象画面，大幅提升“边讲边画”的沉浸感与温度。
+
+## 十、高频交互质感与 3D 联动硬红线（2026-12-24 下午增补）
+
+1. **严禁同一行内联 `<WordSyncReveal>` 突增 DOM 引发居中硬跳**：
+   - 在居中对齐的标题或数据条中，若前面写静态文字、后面直接内联 `<WordSyncReveal atSec={...}>` 追加右侧内容，新节点在触发帧从 `null` 突然插入 DOM 会把左侧已有文字瞬间向左硬顶一大截，观感明显卡顿突兀。
+   - **正解**：一律用 `position: absolute` + 连续缓动 `translateX(±shift * split)`（`CenterToSplit` / `TransferBanner` 模式）让左侧数字丝滑平移让位，同时淡入中间细竖线与右侧指标。
+2. **严禁使用 `border: ... double` 等老式双横线装饰**：
+   - 粗双横线在 9:16 高清竖屏下显廉价且与 3D 舞台割裂；数据横幅统一改用**柔和微投影悬浮轻卡片**（`borderRadius: 24, background: rgba(255,255,255,0.88), boxShadow: 0 14px 36px rgba(21,37,54,0.08)`）搭配极细竖向分隔线与轻色胶囊标签。
+3. **最后一幕定格标准写法**：
+   - 因 `SmoothScene` 要求 `exitSec > 0`，最后一幕必须直接写标准 `<SmoothScene fromSec={...} toSec={片长 + 0.5} exitSec={0.22}>`（字面量数字），既保证终帧 100% 不渐隐，又让 `qa-audit.mjs` 完整覆盖扫描，严禁自建非标准包装组件绕开 QA。
+4. **3D 视觉扩展包（`three-motion-pack`）接入与降级铁律**：
+   - 凡引入 `three-kit`（`ThreeGeoMap`、`ThreeDataBars`、`ThreeDioramaCompare`、`ThreeStudioStage`），渲染必加 `--gl=angle`；
+   - 若前置 AI 无字剖面图（Nano Banana）遇 `503` 容量不足，立即切换 `ThreeStudioStage` 实时 3D 建模或 2D 矢量原语，**绝不卡单**。

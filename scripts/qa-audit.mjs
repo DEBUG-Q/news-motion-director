@@ -375,6 +375,12 @@ function auditSceneCode(scenePath, durationSec = 0) {
   if (avatarTag && !/\breturnAtSec\s*=/.test(avatarTag[1])) {
     polishRisks.push({line: code.slice(0, avatarTag.index).split("\n").length, kind: "missing-returnAtSec", detail: `SafeAvatar 未传 returnAtSec（片尾头像应平滑回中放大）`});
   }
+  for (const db of code.matchAll(/\bborder(?:Top|Bottom)?\s*:\s*[^,\n}]*\bdouble\b/g)) {
+    polishRisks.push({line: code.slice(0, db.index).split("\n").length, kind: "double-border-style", detail: `使用了廉价 double 双横线修饰（请改用柔和微投影悬浮轻卡片 + 细竖线）`});
+  }
+  for (const ij of code.matchAll(/>[^<\n{}]{1,24}<WordSyncReveal\b/g)) {
+    polishRisks.push({line: code.slice(0, ij.index).split("\n").length, kind: "inline-reveal-jump", detail: `同行内联 <WordSyncReveal> 会在触发帧突增 DOM 引发居中文字水平硬跳（请改用 absolute + translateX 连续缓动展开）`});
+  }
   // 2026-12-24 新增：幕内子层同位交叉淡出/淡入拖影检测 + 收集全片转场时间点（供四连拍密集核查）
   const sublayerGhostRisks = [];
   const transitionSet = new Set();
