@@ -61,7 +61,11 @@ function fmtSec(sec) {
 
 function loadWords(transcriptPath) {
   if (!transcriptPath) return [];
-  const data = JSON.parse(fs.readFileSync(transcriptPath, "utf8"));
+  const rawJson = fs
+    .readFileSync(transcriptPath, "utf8")
+    .replace(/\bNaN\b/g, "null")
+    .replace(/\b-?Infinity\b/g, "null");
+  const data = JSON.parse(rawJson);
   const words = [];
   for (const seg of data.segments || []) {
     for (const w of seg.words || []) {
@@ -345,10 +349,74 @@ function auditSceneCode(scenePath, durationSec = 0) {
   if (avatarTag && !/\breturnAtSec\s*=/.test(avatarTag[1])) {
     polishRisks.push({line: code.slice(0, avatarTag.index).split("\n").length, kind: "missing-returnAtSec", detail: `SafeAvatar 未传 returnAtSec（片尾头像应平滑回中放大）`});
   }
+  // 2026-12-24 新增：幕内子层同位交叉淡出/淡入拖影检测 + 收集全片转场时间点（供四连拍密集核查）
+  const sublayerGhostRisks = [];
+  const transitionSet = new Set();
+  for (const sc of parsedScenes) {
+    if (sc.fromSec > 0.2) transitionSet.add(Number(sc.fromSec.toFixed(2)));
+    if (sc.toSec < (durationSec || 9999) - 0.5) transitionSet.add(Number(sc.toSec.toFixed(2)));
+  }
+  const enterTimes = [];
+  for (const em of code.matchAll(/\b(?:atSec|leftAtSec|rightAtSec|at)\s*=\s*\{\s*([0-9]+(?:\.[0-9]+)?)\s*\}/g)) {
+    const t = Number(em[1]);
+    enterTimes.push({t, line: code.slice(0, em.index).split("\n").length});
+    if (/leftAtSec|rightAtSec/.test(em[0])) transitionSet.add(Number(t.toFixed(2)));
+  }
+  for (const fm of code.matchAll(/opacity\s*:\s*1\s*-\s*(?:p|easeProgress)\(\s*(?:frame\s*,\s*)?([0-9]+(?:\.[0-9]+)?)(?:\s*,\s*([0-9]+(?:\.[0-9]+)?))?/g)) {
+    const fadeAt = Number(fm[1]);
+    const fadeDur = fm[2] ? Number(fm[2]) : 0.58;
+    const lineNo = code.slice(0, fm.index).split("\n").length;
+    transitionSet.add(Number(fadeAt.toFixed(2)));
+    const colliding = enterTimes.find((e) => Math.abs(e.t - fadeAt) < 0.15 && fadeDur >= 0.45 && e.line !== lineNo);
+    if (colliding) {
+      sublayerGhostRisks.push({
+        line: lineNo,
+        fadeAtSec: fadeAt,
+        fadeDurSec: fadeDur,
+        enterAtSec: colliding.t,
+        enterLine: colliding.line,
+      });
+    }
+  }
+  const transitionPoints = [...transitionSet].filter((t) => t >= 0.2 && (!durationSec || t <= durationSec - 0.2)).sort((a, b) => a - b);
   const totalScenes = (code.match(/<SmoothScene\b/g) || []).length;
   const totalReveals = (code.match(/<WordSyncReveal\b/g) || []).length;
-  return {shortReveals, sceneOverlaps, finalFadeIssue, staticSplitRisks, rushedRevealRisks, polishRisks, scenes, reveals, unsupported,
+  return {shortReveals, sceneOverlaps, finalFadeIssue, staticSplitRisks, rushedRevealRisks, polishRisks, sublayerGhostRisks, transitionPoints, scenes, reveals, unsupported,
     coverage: scenes && reveals && !unsupported && totalScenes === scenes && totalReveals === reveals ? "literal-only" : "incomplete"};
+}
+
+function generateTransitionSheets(videoPath, outDir, durationSec, transitionPoints) {
+  if (!transitionPoints || transitionPoints.length === 0) return [];
+  const trDir = path.join(outDir, "transitions");
+  fs.mkdirSync(trDir, { recursive: true });
+  const offsets = [-0.15, 0, 0.15, 0.35];
+  const sheets = [];
+  // 每张转场体检图最多放 5 个切换点（每行 4 连拍，共 4x5）
+  const perSheet = 5;
+  for (let s = 0; s < transitionPoints.length; s += perSheet) {
+    const group = transitionPoints.slice(s, s + perSheet);
+    const frameFiles = [];
+    for (let gi = 0; gi < group.length; gi++) {
+      const center = group[gi];
+      for (let oi = 0; oi < offsets.length; oi++) {
+        const ts = Math.max(0, Math.min(durationSec - 0.05, center + offsets[oi]));
+        const fPath = path.join(trDir, `tmp_${s}_${gi}_${oi}.png`);
+        execFileSync("ffmpeg", [
+          "-v", "error", "-y", "-ss", ts.toFixed(3), "-i", videoPath,
+          "-vf", "scale=270:480", "-frames:v", "1", fPath,
+        ]);
+        frameFiles.push(fPath);
+      }
+    }
+    const outFile = path.join(trDir, `transition_sheet_${Math.floor(s / perSheet) + 1}.png`);
+    const rows = group.length;
+    const inputs = frameFiles.flatMap((f) => ["-i", f]);
+    const filter = frameFiles.map((_, idx) => `[${idx}:v]`).join("") + `concat=n=${frameFiles.length}:v=1:a=0,tile=4x${rows}:margin=6:padding=6:color=0xC81E3A`;
+    execFileSync("ffmpeg", ["-v", "error", "-y", ...inputs, "-filter_complex", filter, "-frames:v", "1", outFile]);
+    for (const f of frameFiles) fs.unlinkSync(f);
+    sheets.push({ file: outFile, points: group });
+  }
+  return sheets;
 }
 
 function generateStoryboards(videoPath, outDir, durationSec) {
@@ -398,6 +466,7 @@ function main() {
   const visual = analyzeFrames(args.video, words, durationSec);
   const codeAudit = auditSceneCode(args.scene, durationSec);
   const sheets = generateStoryboards(args.video, args.out, durationSec);
+  const transitionSheets = generateTransitionSheets(args.video, args.out, durationSec, codeAudit.transitionPoints || []);
 
   const lines = [
     `# 视频节奏与留白自动体检报告`,
@@ -422,6 +491,7 @@ function main() {
     `- **静态双栏预留白洞风险（建议改用 SoloToSplit）**：${(codeAudit.staticSplitRisks || []).length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${codeAudit.staticSplitRisks.length} 处`}`,
     `- **过急生硬入场风险（enterSec<0.30s 或 durationSec<0.45s）**：${(codeAudit.rushedRevealRisks || []).length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${codeAudit.rushedRevealRisks.length} 处`}`,
     `- **高频细节顽疾（固定minHeight空框 / 硬切 / 千位逗号 / 漏片尾回中）**：${(codeAudit.polishRisks || []).length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${codeAudit.polishRisks.length} 处`}`,
+    `- **幕内子层同位交叉拖影风险（旧层淡出与新层同秒入场重叠）**：${(codeAudit.sublayerGhostRisks || []).length === 0 ? "✅ 未发现候选" : `⚠️ 发现 ${codeAudit.sublayerGhostRisks.length} 处`}`,
     ``,
   ];
 
@@ -489,14 +559,29 @@ function main() {
     lines.push(``);
   }
 
+  if ((codeAudit.sublayerGhostRisks || []).length > 0) {
+    lines.push(`## 五之五、幕内子层同位交叉拖影风险明细`);
+    for (const g of codeAudit.sublayerGhostRisks) {
+      lines.push(`- 源码第 \`L${g.line}\` 行：旧层于 \`${g.fadeAtSec}s\` 开始淡出（耗时 \`${g.fadeDurSec}s\`），与第 \`L${g.enterLine}\` 行 \`${g.enterAtSec}s\` 新层入场同位交叠，建议旧层提前 \`0.25s\` 退完后再进新层`);
+    }
+    lines.push(``);
+  }
+
   lines.push(`## 六、1fps 故事板长图`);
   for (const s of sheets) {
     lines.push(`- \`${s}\``);
   }
+  if (transitionSheets.length > 0) {
+    lines.push(``);
+    lines.push(`## 六之二、转场四连拍密集体检图（每切换点 -0.15s / 0s / +0.15s / +0.35s）`);
+    for (const ts of transitionSheets) {
+      lines.push(`- \`${ts.file}\`（覆盖切换点：${ts.points.map((p) => `${p}s`).join(", ")}）`);
+    }
+  }
 
   const reportPath = path.join(args.out, "audit_report.md");
   fs.writeFileSync(reportPath, lines.join("\n") + "\n", "utf8");
-  fs.writeFileSync(path.join(args.out, "audit_report.json"), JSON.stringify({durationSec, config, visual, codeAudit, sheets}, null, 2) + "\n");
+  fs.writeFileSync(path.join(args.out, "audit_report.json"), JSON.stringify({durationSec, config, visual, codeAudit, sheets, transitionSheets}, null, 2) + "\n");
   console.log(lines.join("\n"));
   const risks = [visual.blankLowerRuns, visual.emptyCardRuns, visual.topIntrusionRuns, visual.subIntrusionRuns, visual.footerIntrusionRuns, codeAudit.shortReveals, codeAudit.sceneOverlaps].reduce((n, r) => n + r.length, 0) + (codeAudit.finalFadeIssue ? 1 : 0);
   process.exitCode = risks ? 1 : codeAudit.coverage !== "literal-only" ? 2 : 0;
