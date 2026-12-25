@@ -375,6 +375,19 @@ function auditSceneCode(scenePath, durationSec = 0) {
   if (avatarTag && !/\breturnAtSec\s*=/.test(avatarTag[1])) {
     polishRisks.push({line: code.slice(0, avatarTag.index).split("\n").length, kind: "missing-returnAtSec", detail: `SafeAvatar 未传 returnAtSec（片尾头像应平滑回中放大）`});
   }
+  if (avatarTag && !/\benvelope\s*=/.test(avatarTag[1])) {
+    polishRisks.push({line: code.slice(0, avatarTag.index).split("\n").length, kind: "missing-avatar-envelope", detail: `SafeAvatar 未传真实音频包络 envelope（会导致全片头像光环与片尾声波柱静止无呼吸感）`});
+  }
+  for (const ye of code.matchAll(/\b(20\d{2}E)\b/g)) {
+    polishRisks.push({line: code.slice(0, ye.index).split("\n").length, kind: "year-estimate-suffix", detail: `年份带金融缩写 "${ye[1]}"（普通观众易困惑，请直接写纯年份数字如 2027/2028）`});
+  }
+  for (const st of code.matchAll(/>([^<>{}\n]*[\u4e00-\u9fa5][^<>{}\n]*)<\//g)) {
+    const rawText = st[1].trim();
+    const zhCount = (rawText.match(/[\u4e00-\u9fa5]/g) || []).length;
+    if (zhCount >= 18 && !/^来源[:：]/.test(rawText) && !/研究中心|测算|统计|截至/.test(rawText)) {
+      polishRisks.push({line: code.slice(0, st.index).split("\n").length, kind: "subtitle-duplication-text", detail: `单条画面文案长达 ${zhCount} 字（"${rawText.slice(0, 18)}…"），疑似“动效变动态字幕”，请改用 SVG/手绘图形 + 4–12 字核心数据锚点`});
+    }
+  }
   for (const db of code.matchAll(/\bborder(?:Top|Bottom)?\s*:\s*[^,\n}]*\bdouble\b/g)) {
     polishRisks.push({line: code.slice(0, db.index).split("\n").length, kind: "double-border-style", detail: `使用了廉价 double 双横线修饰（请改用柔和微投影悬浮轻卡片 + 细竖线）`});
   }
